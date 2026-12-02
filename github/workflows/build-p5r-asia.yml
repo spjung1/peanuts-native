@@ -1,0 +1,111 @@
+# Peanuts Native 0.1.10 + 아시아판 P5R(01004B10157F2000) 테스트 APK 빌드
+# 위치: 포크한 저장소의 .github/workflows/build-p5r-asia.yml
+# 실행: Actions 탭 → "Build P5R Asia APK" → Run workflow
+# 결과: 실행이 끝나면 화면 아래 Artifacts에서 p5r-asia-apk(zip) 다운로드
+# 주의: 검증되지 않은 초안이에요. 아시아판 프로필은 글로벌판(01005CA01580E000)을 복사해 ID만 바꾼 추측본이에요.
+
+name: Build P5R Asia APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "공식 APK를 받을 igawa6/peanuts-native 릴리스 태그 (비우면 최신 릴리스)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ASIA_ID: 01004B10157F2000
+      GLOBAL_ID: 01005CA01580E000
+      SRC_COMMIT: e446caefbb24abe0955db1c77c87ab786531b4a0   # "Version 0.1.10" 커밋. 공식 0.1.10 APK와 같은 소스여야 함
+    steps:
+      - name: Checkout Peanuts Native 0.1.10 source
+        uses: actions/checkout@v4
+        with:
+          repository: igawa6/peanuts-native
+          ref: ${{ env.SRC_COMMIT }}
+          path: src
+          fetch-depth: 1
+
+      - name: Checkout this fork (official.apk가 올려져 있으면 사용)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          fetch-depth: 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Python packages
+        run: python -m pip install fonttools lz4 capstone
+
+      - name: Android SDK / NDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "sdk.dir=$SDK" > src/android/app/local.properties
+
+      - name: Get the official 0.1.10 APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work
+          if [ -f fork/official.apk ]; then
+            cp fork/official.apk work/official.apk
+          else
+            gh release download ${{ inputs.release_tag }} --repo igawa6/peanuts-native --pattern '*.apk' --dir work/dl
+            cp "$(ls work/dl/*.apk | head -1)" work/official.apk
+          fi
+          unzip -p work/official.apk assets/kits/manifest.tsv | head -1
+
+      - name: Build the packer stage from the official APK
+        run: |
+          STAGE="$PWD/work/stage"
+          mkdir -p "$STAGE/lib" "$STAGE/python" work/apk
+          unzip -q work/official.apk 'lib/arm64-v8a/*' 'assets/pack/python.zip' -d work/apk
+          cp work/apk/lib/arm64-v8a/*.so "$STAGE/lib/"
+          unzip -q work/apk/assets/pack/python.zip -d "$STAGE/python"
+          ls "$STAGE/lib"
+          echo "NX_PACK_STAGE=$STAGE" >> "$GITHUB_ENV"
+
+      - name: Add the guessed Asian P5R profile
+        run: |
+          cd src/dm/games
+          cp -r "$GLOBAL_ID" "$ASIA_ID"
+          sed -i -E "s/^title_id\t.*/title_id\t$ASIA_ID/; s/^program_id\t.*/program_id\t$ASIA_ID/; s/^name\t.*/name\tPersona 5 Royal (Asia, test)/" "$ASIA_ID/game.tsv"
+          grep -E "^(title_id|program_id|name|build|romfs_marker)\b" "$ASIA_ID/game.tsv"
+
+      - name: Build APK (installs beside the official app)
+        working-directory: src/android/app
+        run: |
+          chmod +x gradlew
+          ./gradlew apk \
+            -PnxApp=peanuts \
+            -PnxAppId=p5rasia \
+            -PnxLabel="Peanuts P5R Asia" \
+            -PnxGames=${ASIA_ID},${GLOBAL_ID} \
+            -PnxPackStage="$NX_PACK_STAGE"
+          find . -name '*.apk' -newer gradlew -print
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p5r-asia-apk
+          path: |
+            src/android/app/out/*.apk
+            src/out/*.apk
+            src/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
